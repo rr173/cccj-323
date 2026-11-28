@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from . import services
 from .database import DEFAULT_DB_PATH, connect, init_db
 from .schemas import (
+    BatchIn,
     DiscardIn,
     ExclusionsIn,
     LoadIn,
@@ -213,7 +214,14 @@ def plan_pot(body: PotPlanIn, conn=Depends(get_conn)):
 @serialized
 def start_pot(pot_id: int, body: PotStartIn, conn=Depends(get_conn)):
     try:
-        return services.start_pot(conn, pot_id, body.actual_labels, body.actual_qty)
+        return services.start_pot(
+            conn,
+            pot_id,
+            body.actual_labels,
+            body.actual_qty,
+            batch_inputs=[line.model_dump() for line in body.batch_inputs],
+            portion_inputs=[line.model_dump() for line in body.portion_inputs],
+        )
     except services.DomainError as e:
         raise HTTPException(e.status_code, e.detail)
 
@@ -263,6 +271,67 @@ def pot_unallocated(pot_id: int, conn=Depends(get_conn)):
 def discard_portion(portion_id: int, body: DiscardIn, conn=Depends(get_conn)):
     try:
         return services.discard_portion(conn, portion_id, body.reason)
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+# --------------------------------------------------------------------------- #
+# received batches & quarantine (kitchen side)
+# --------------------------------------------------------------------------- #
+
+@app.post("/batches", status_code=201, tags=["batches"])
+@serialized
+def receive_batch(body: BatchIn, conn=Depends(get_conn)):
+    try:
+        return services.receive_batch(conn, body.batch_no, body.qty_received)
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+@app.get("/batches", tags=["batches"])
+@serialized
+def list_batches(conn=Depends(get_conn)):
+    return services.list_batches(conn)
+
+
+@app.get("/batches/{batch_id}", tags=["batches"])
+@serialized
+def get_batch(batch_id: int, conn=Depends(get_conn)):
+    try:
+        return services.get_batch_detail(conn, batch_id)
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+@app.post("/batches/{batch_id}/quarantine", status_code=201, tags=["quarantine"])
+@serialized
+def open_quarantine(batch_id: int, conn=Depends(get_conn)):
+    try:
+        return services.open_quarantine(conn, batch_id)
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+@app.post("/quarantine-orders/{order_id}/lift", tags=["quarantine"])
+@serialized
+def lift_quarantine(order_id: int, conn=Depends(get_conn)):
+    try:
+        return services.lift_quarantine(conn, order_id)
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+@app.get("/quarantine-orders", tags=["quarantine"])
+@serialized
+def list_quarantine_orders(conn=Depends(get_conn)):
+    return services.list_quarantine_orders(conn)
+
+
+@app.get("/quarantine-orders/{order_id}", tags=["quarantine"])
+@serialized
+def get_quarantine_order(order_id: int, conn=Depends(get_conn)):
+    try:
+        return services.get_quarantine_order(conn, order_id)
     except services.DomainError as e:
         raise HTTPException(e.status_code, e.detail)
 

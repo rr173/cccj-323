@@ -24,7 +24,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from .database import dumps_labels, loads_labels
+from .database import dumps_labels, loads_labels, savepoint
 
 
 class DomainError(Exception):
@@ -137,10 +137,113 @@ def _is_withdrawn(conn: sqlite3.Connection, meal_id: int, prep_type_id: int) -> 
 
 
 # --------------------------------------------------------------------------- #
+# provenance & quarantine tracing
+# --------------------------------------------------------------------------- #
+# Verdict vocabulary:
+#   "quarantined"    = an open quarantine order covers a batch reachable
+#                      through declared real sources (a proven hit);
+#   "undeterminable" = no proven hit, but the facts include an unregistered
+#                      source somewhere upstream, so containment cannot be
+#                      decided (无法判断);
+#   "clear"          = fully registered sources and none of them quarantined.
+
+def _active_quarantine_batch_ids(conn: sqlite3.Connection) -> set[int]:
+    return {
+        r["batch_id"]
+        for r in conn.execute(
+            "SELECT DISTINCT batch_id FROM quarantine_orders WHERE status = 'open'"
+        ).fetchall()
+    }
+
+
+def _pot_provenance(
+    conn: sqlite3.Connection,
+) -> tuple[dict[int, set[int]], dict[int, bool]]:
+    """Trace every pot back to received batches.
+
+    Returns ``(known, has_unknown)`` where ``known[pot]`` is the set of
+    received-batch ids reachable through declared real sources and
+    ``has_unknown[pot]`` says whether some path contains an unregistered
+    source. A pot that started without any material declaration keeps
+    unregistered provenance by itself; a pot that took a portion whose own pot
+    has unregistered provenance inherits that fact alongside its known
+    sources -- both facts are retained.
+    """
+    pot_rows = conn.execute("SELECT id, status FROM pots ORDER BY id").fetchall()
+    direct_batches: dict[int, set[int]] = {}
+    unknown_direct: set[int] = set()
+    source_pots: dict[int, list[int]] = {}
+    for pr in pot_rows:
+        pot_id = pr["id"]
+        batch_rows = conn.execute(
+            "SELECT batch_id FROM pot_batch_inputs WHERE pot_id = ?", (pot_id,)
+        ).fetchall()
+        portion_rows = conn.execute(
+            """
+            SELECT p.pot_id AS source_pot
+            FROM pot_portion_inputs pi
+            JOIN portions p ON p.id = pi.source_portion_id
+            WHERE pi.pot_id = ?
+            """,
+            (pot_id,),
+        ).fetchall()
+        source_pots[pot_id] = [r["source_pot"] for r in portion_rows]
+        if batch_rows or portion_rows:
+            direct_batches[pot_id] = {r["batch_id"] for r in batch_rows}
+        elif pr["status"] != "planned":
+            # Started/done pot with no declaration at all: legacy data or a
+            # start that registered no material facts.
+            unknown_direct.add(pot_id)
+
+    known_memo: dict[int, set[int]] = {}
+    unknown_memo: dict[int, bool] = {}
+
+    def resolve(pot_id: int, stack: set[int]) -> tuple[set[int], bool]:
+        if pot_id in known_memo:
+            return known_memo[pot_id], unknown_memo[pot_id]
+        if pot_id in stack:  # defensive; investment cycles cannot really form
+            return set(), True
+        stack.add(pot_id)
+        batches = set(direct_batches.get(pot_id, set()))
+        unknown = pot_id in unknown_direct
+        for src in source_pots.get(pot_id, []):
+            src_batches, src_unknown = resolve(src, stack)
+            batches |= src_batches
+            unknown = unknown or src_unknown
+        stack.discard(pot_id)
+        known_memo[pot_id] = batches
+        unknown_memo[pot_id] = unknown
+        return batches, unknown
+
+    for pr in pot_rows:
+        resolve(pr["id"], set())
+    return known_memo, unknown_memo
+
+
+class Trace:
+    """Point-in-time provenance/quarantine view for one serialized request."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+        self.known, self.unknown = _pot_provenance(conn)
+        self.active_batches = _active_quarantine_batch_ids(conn)
+
+    def pot_verdict(self, pot_id: int) -> str:
+        if self.known.get(pot_id, set()) & self.active_batches:
+            return "quarantined"
+        if self.unknown.get(pot_id, False):
+            return "undeterminable"
+        return "clear"
+
+    def portion_verdict(self, portion: sqlite3.Row) -> str:
+        return self.pot_verdict(portion["pot_id"])
+
+
+# --------------------------------------------------------------------------- #
 # allocation engine
 # --------------------------------------------------------------------------- #
 
-def _prune(conn: sqlite3.Connection) -> None:
+def _prune(conn: sqlite3.Connection, trace: Trace) -> None:
     """Release claims that are no longer valid after a state change."""
     for rv in conn.execute("SELECT * FROM reservations").fetchall():
         meal = conn.execute(
@@ -183,6 +286,10 @@ def _prune(conn: sqlite3.Connection) -> None:
             or meal["status"] != "open"
             or not _compatible(_pot_labels(conn, pot), loads_labels(meal["exclusions"]))
         )
+        # Quarantine: only the reservation is released. Loaded portions stay
+        # physically in the meal and can never be delivered while quarantined.
+        if not release and trace.pot_verdict(r["pot_id"]) == "quarantined":
+            release = True
         if not release:
             demand = _recipe_demand(conn, r["meal_id"]).get(pot["prep_type_id"], 0)
             release = _held_real_count(conn, r["meal_id"], pot["prep_type_id"]) > demand
@@ -239,8 +346,11 @@ def reallocate(conn: sqlite3.Connection) -> None:
     Priority: real portions of completed pots first (they can be loaded now),
     then portions of active pots, then free capacity of planned pots, oldest
     first. Within each source, meals win strictly by acceptance order.
+    Portions made by (directly or indirectly) a quarantined batch are never
+    offered to anyone while any quarantine order on that batch stays open.
     """
-    _prune(conn)
+    trace = Trace(conn)
+    _prune(conn, trace)
 
     free_portions = conn.execute(
         """
@@ -252,6 +362,8 @@ def reallocate(conn: sqlite3.Connection) -> None:
         """
     ).fetchall()
     for portion in free_portions:
+        if trace.portion_verdict(portion) == "quarantined":
+            continue
         pot = conn.execute("SELECT * FROM pots WHERE id = ?", (portion["pot_id"],)).fetchone()
         meal = _earliest_candidate(
             conn, portion["pt"], _pot_labels(conn, pot)
@@ -426,6 +538,7 @@ def get_meal_detail(conn: sqlite3.Connection, meal_id: int) -> dict:
     unmet_loaded = _unmet_loaded(conn, meal_id)
     unmet_alloc = _unmet_alloc(conn, meal_id)
     loaded = []
+    trace = Trace(conn)
     for r in conn.execute(
         """
         SELECT p.id AS portion_id, p.pot_id, po.prep_type_id, pt.name AS prep_type_name,
@@ -445,6 +558,7 @@ def get_meal_detail(conn: sqlite3.Connection, meal_id: int) -> dict:
                 "prep_type_id": r["prep_type_id"],
                 "prep_type_name": r["prep_type_name"],
                 "labels": loads_labels(r["actual_labels"]),
+                "quarantine_verdict": trace.pot_verdict(r["pot_id"]),
             }
         )
     reservations = [
@@ -633,12 +747,33 @@ def start_pot(
     pot_id: int,
     actual_labels: list[str],
     actual_qty: int,
+    batch_inputs: list[dict] | None = None,
+    portion_inputs: list[dict] | None = None,
 ) -> dict:
     pot = _get(conn, "pots", pot_id)
     if pot["status"] != "planned":
         raise DomainError(409, f"pot {pot_id} already started (status={pot['status']})")
     if actual_qty <= 0:
         raise DomainError(422, "actual quantity must be positive")
+    batch_inputs = batch_inputs or []
+    portion_inputs = portion_inputs or []
+
+    # Normalize the declaration and reject duplicated lines up front.
+    batch_use: dict[int, int] = {}
+    for line in batch_inputs:
+        batch_id = int(line["batch_id"])
+        qty = int(line["qty"])
+        if qty <= 0:
+            raise DomainError(422, "batch input quantities must be positive")
+        if batch_id in batch_use:
+            raise DomainError(422, f"batch {batch_id} is declared more than once")
+        batch_use[batch_id] = qty
+    portion_ids: list[int] = []
+    for line in portion_inputs:
+        portion_ids.append(int(line["portion_id"]))
+    if len(set(portion_ids)) != len(portion_ids):
+        raise DomainError(422, "a source portion is declared more than once")
+
     fixed = _fixed_labels(conn, pot["prep_type_id"])
     missing = sorted(set(fixed) - set(actual_labels))
     if missing:
@@ -648,57 +783,136 @@ def start_pot(
             f"missing: {', '.join(missing)}",
         )
     labels = sorted(set(actual_labels))
-    # Lock labels and quantity together; immutable from now on.
-    conn.execute(
-        """
-        UPDATE pots
-        SET status = 'active', actual_qty = ?, actual_labels = ?,
-            started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        WHERE id = ?
-        """,
-        (actual_qty, dumps_labels(labels), pot_id),
-    )
-    for seq in range(1, actual_qty + 1):
-        conn.execute(
-            "INSERT INTO portions (pot_id, seq, state) VALUES (?, ?, 'container')",
-            (pot_id, seq),
-        )
-    # Convert planned reservations into real portion holds. Non-compliant or
-    # no-longer-needed claims are dropped so the portions join the free pool.
-    reservations = conn.execute(
-        "SELECT * FROM reservations WHERE pot_id = ? ORDER BY meal_id", (pot_id,)
-    ).fetchall()
-    for rv in reservations:
-        meal = conn.execute(
-            "SELECT status, exclusions FROM meals WHERE id = ?", (rv["meal_id"],)
-        ).fetchone()
-        ok = (
-            meal is not None
-            and meal["status"] == "open"
-            and _compatible(labels, loads_labels(meal["exclusions"]))
-        )
-        if ok:
-            demand = _recipe_demand(conn, rv["meal_id"]).get(rv["prep_type_id"], 0)
-            need = max(
-                0, demand - _held_real_count(conn, rv["meal_id"], rv["prep_type_id"])
-            )
-            ok = need > 0
-            qty = min(rv["qty"], need)
-        else:
-            qty = 0
-        if ok and qty > 0:
-            free_portions = conn.execute(
-                "SELECT id FROM portions WHERE pot_id = ? AND state = 'container' "
-                "AND meal_id IS NULL ORDER BY seq LIMIT ?",
-                (pot_id, qty),
-            ).fetchall()
-            for fp in free_portions:
-                conn.execute(
-                    "UPDATE portions SET meal_id = ? WHERE id = ?",
-                    (rv["meal_id"], fp["id"]),
+
+    # Everything below is one atomic domain operation: if any declared input
+    # is unavailable, the start as a whole never takes effect.
+    with savepoint(conn):
+        active_batches = _active_quarantine_batch_ids(conn)
+
+        # Validate batch material: batch exists, not quarantined, enough units
+        # left after everything already consumed by earlier starts.
+        for batch_id, qty in batch_use.items():
+            batch = conn.execute(
+                "SELECT * FROM batches WHERE id = ?", (batch_id,)
+            ).fetchone()
+            if batch is None:
+                raise DomainError(404, f"batch {batch_id} not found")
+            if batch_id in active_batches:
+                raise DomainError(
+                    409,
+                    f"batch {batch['batch_no']} is under an open quarantine "
+                    f"order and cannot be used",
                 )
-    conn.execute("DELETE FROM reservations WHERE pot_id = ?", (pot_id,))
-    reallocate(conn)
+            used = conn.execute(
+                "SELECT COALESCE(SUM(qty),0) AS c FROM pot_batch_inputs WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()["c"]
+            available = batch["qty_received"] - used
+            if qty > available:
+                raise DomainError(
+                    409,
+                    f"batch {batch['batch_no']} has only {available} unit(s) left, "
+                    f"start declared {qty}",
+                )
+
+        # Validate whole-portion material. Only a portion still in the common
+        # container and never reserved for a meal can be invested; once
+        # invested it can never be invested again or be loaded into a meal.
+        trace = Trace(conn)
+        for portion_id in portion_ids:
+            portion = conn.execute(
+                "SELECT * FROM portions WHERE id = ?", (portion_id,)
+            ).fetchone()
+            if portion is None:
+                raise DomainError(404, f"portion {portion_id} not found")
+            if portion["state"] != "container":
+                raise DomainError(
+                    409,
+                    f"portion {portion_id} is not in the common container "
+                    f"(state={portion['state']}) and cannot be invested",
+                )
+            if portion["meal_id"] is not None:
+                raise DomainError(
+                    409,
+                    f"portion {portion_id} is reserved for a meal and cannot be invested",
+                )
+            if trace.portion_verdict(portion) == "quarantined":
+                raise DomainError(
+                    409,
+                    f"portion {portion_id} traces to a quarantined batch and "
+                    f"cannot be invested",
+                )
+
+        # Lock labels and quantity together; immutable from now on.
+        conn.execute(
+            """
+            UPDATE pots
+            SET status = 'active', actual_qty = ?, actual_labels = ?,
+                started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?
+            """,
+            (actual_qty, dumps_labels(labels), pot_id),
+        )
+        for seq in range(1, actual_qty + 1):
+            conn.execute(
+                "INSERT INTO portions (pot_id, seq, state) VALUES (?, ?, 'container')",
+                (pot_id, seq),
+            )
+        # Record the actual sources. Every portion produced by this pot
+        # inherits all of them. A declaration-free start leaves no rows,
+        # which keeps its provenance unregistered.
+        for batch_id, qty in batch_use.items():
+            conn.execute(
+                "INSERT INTO pot_batch_inputs (pot_id, batch_id, qty) VALUES (?, ?, ?)",
+                (pot_id, batch_id, qty),
+            )
+        for portion_id in portion_ids:
+            conn.execute(
+                "INSERT INTO pot_portion_inputs (pot_id, source_portion_id) "
+                "VALUES (?, ?)",
+                (pot_id, portion_id),
+            )
+            conn.execute(
+                "UPDATE portions SET state = 'invested' WHERE id = ?",
+                (portion_id,),
+            )
+
+        # Convert planned reservations into real portion holds. Non-compliant or
+        # no-longer-needed claims are dropped so the portions join the free pool.
+        reservations = conn.execute(
+            "SELECT * FROM reservations WHERE pot_id = ? ORDER BY meal_id", (pot_id,)
+        ).fetchall()
+        for rv in reservations:
+            meal = conn.execute(
+                "SELECT status, exclusions FROM meals WHERE id = ?", (rv["meal_id"],)
+            ).fetchone()
+            ok = (
+                meal is not None
+                and meal["status"] == "open"
+                and _compatible(labels, loads_labels(meal["exclusions"]))
+            )
+            if ok:
+                demand = _recipe_demand(conn, rv["meal_id"]).get(rv["prep_type_id"], 0)
+                need = max(
+                    0, demand - _held_real_count(conn, rv["meal_id"], rv["prep_type_id"])
+                )
+                ok = need > 0
+                qty = min(rv["qty"], need)
+            else:
+                qty = 0
+            if ok and qty > 0:
+                free_portions = conn.execute(
+                    "SELECT id FROM portions WHERE pot_id = ? AND state = 'container' "
+                    "AND meal_id IS NULL ORDER BY seq LIMIT ?",
+                    (pot_id, qty),
+                ).fetchall()
+                for fp in free_portions:
+                    conn.execute(
+                        "UPDATE portions SET meal_id = ? WHERE id = ?",
+                        (rv["meal_id"], fp["id"]),
+                    )
+        conn.execute("DELETE FROM reservations WHERE pot_id = ?", (pot_id,))
+        reallocate(conn)
     return get_pot_detail(conn, pot_id)
 
 
@@ -718,12 +932,15 @@ def complete_pot(conn: sqlite3.Connection, pot_id: int) -> dict:
 def get_pot_detail(conn: sqlite3.Connection, pot_id: int) -> dict:
     pot = _get(conn, "pots", pot_id)
     pt = _prep_type(conn, pot["prep_type_id"])
+    trace = Trace(conn)
+    pot_verdict = trace.pot_verdict(pot_id)
     portions = [
         {
             "portion_id": r["id"],
             "seq": r["seq"],
             "state": r["state"],
             "meal_id": r["meal_id"],
+            "quarantine_verdict": trace.pot_verdict(r["pot_id"]),
         }
         for r in conn.execute(
             "SELECT * FROM portions WHERE pot_id = ? ORDER BY seq", (pot_id,)
@@ -737,15 +954,21 @@ def get_pot_detail(conn: sqlite3.Connection, pot_id: int) -> dict:
         unallocated = pot["planned_qty"] - reserved_capacity
         unallocated_portion_ids: list[int] = []
     else:
+        # Quarantined portions are not usable stock and never count as
+        # available/unallocated inventory.
+        free_rows = conn.execute(
+            "SELECT id, pot_id FROM portions WHERE pot_id = ? AND state = 'container' "
+            "AND meal_id IS NULL ORDER BY seq",
+            (pot_id,),
+        ).fetchall()
         unallocated_portion_ids = [
             r["id"]
-            for r in conn.execute(
-                "SELECT id FROM portions WHERE pot_id = ? AND state = 'container' "
-                "AND meal_id IS NULL ORDER BY seq",
-                (pot_id,),
-            ).fetchall()
+            for r in free_rows
+            if trace.pot_verdict(r["pot_id"]) != "quarantined"
         ]
         unallocated = len(unallocated_portion_ids)
+
+    sources = _pot_sources(conn, pot_id)
     return {
         "id": pot["id"],
         "prep_type_id": pot["prep_type_id"],
@@ -760,8 +983,48 @@ def get_pot_detail(conn: sqlite3.Connection, pot_id: int) -> dict:
         "unallocated_portion_ids": unallocated_portion_ids,
         "started_at": pot["started_at"],
         "completed_at": pot["completed_at"],
+        "provenance_registered": bool(sources["batch_inputs"] or sources["portion_inputs"])
+        or pot["status"] == "planned",
+        "quarantine_verdict": pot_verdict,
+        "sources": sources,
         "portions": portions,
     }
+
+
+def _pot_sources(conn: sqlite3.Connection, pot_id: int) -> dict:
+    """Actual sources declared when this pot started (immutable afterwards)."""
+    batch_inputs = [
+        {
+            "batch_id": r["batch_id"],
+            "batch_no": r["batch_no"],
+            "qty": r["qty"],
+        }
+        for r in conn.execute(
+            """
+            SELECT pi.batch_id, b.batch_no, pi.qty
+            FROM pot_batch_inputs pi JOIN batches b ON b.id = pi.batch_id
+            WHERE pi.pot_id = ? ORDER BY pi.batch_id
+            """,
+            (pot_id,),
+        ).fetchall()
+    ]
+    portion_inputs = [
+        {
+            "portion_id": r["id"],
+            "pot_id": r["pot_id"],
+            "seq": r["seq"],
+            "state": r["state"],
+        }
+        for r in conn.execute(
+            """
+            SELECT p.id, p.pot_id, p.seq, p.state
+            FROM pot_portion_inputs pi JOIN portions p ON p.id = pi.source_portion_id
+            WHERE pi.pot_id = ? ORDER BY p.id
+            """,
+            (pot_id,),
+        ).fetchall()
+    ]
+    return {"batch_inputs": batch_inputs, "portion_inputs": portion_inputs}
 
 
 def list_pots(conn: sqlite3.Connection) -> list[dict]:
@@ -786,6 +1049,7 @@ def load_portion(
         raise DomainError(409, "meal already delivered")
     exclusions = loads_labels(meal["exclusions"])
     demand = _recipe_demand(conn, meal_id)
+    trace = Trace(conn)
 
     if portion_id is not None:
         portion = _get(conn, "portions", portion_id)
@@ -796,6 +1060,12 @@ def load_portion(
             raise DomainError(409, "only portions from completed pots can be loaded")
         if portion["meal_id"] is not None and portion["meal_id"] != meal_id:
             raise DomainError(409, f"portion {portion_id} is reserved for another meal")
+        if trace.portion_verdict(portion) == "quarantined":
+            raise DomainError(
+                409,
+                f"portion {portion_id} traces to a quarantined batch and cannot "
+                f"be reserved, loaded or listed as available",
+            )
         if pot["prep_type_id"] not in demand:
             raise DomainError(422, "this prep type is not part of the meal's recipe")
         loaded = _loaded_counts(conn, meal_id).get(pot["prep_type_id"], 0)
@@ -831,6 +1101,8 @@ def load_portion(
                 (pt_id, meal_id),
             ).fetchall()
             for r in rows:
+                if trace.portion_verdict(r) == "quarantined":
+                    continue
                 pot = _get(conn, "pots", r["pot_id"])
                 if _compatible(loads_labels(pot["actual_labels"]), exclusions):
                     candidates.append(r)
@@ -877,11 +1149,12 @@ def deliver_meal(conn: sqlite3.Connection, meal_id: int) -> dict:
         raise DomainError(409, "meal already delivered")
     exclusions = loads_labels(meal["exclusions"])
     demand = _recipe_demand(conn, meal_id)
+    trace = Trace(conn)
     problems: list[str] = []
     for pt_id, qty in demand.items():
         rows = conn.execute(
             """
-            SELECT p.id, po.actual_labels, po.status
+            SELECT p.id, po.actual_labels, po.status, p.pot_id
             FROM portions p JOIN pots po ON po.id = p.pot_id
             WHERE p.meal_id = ? AND p.state = 'loaded' AND po.prep_type_id = ?
             """,
@@ -896,6 +1169,17 @@ def deliver_meal(conn: sqlite3.Connection, meal_id: int) -> dict:
             name = _prep_type(conn, pt_id)["name"]
             problems.append(
                 f"{name}: needs {qty} compliant loaded portion(s), has {len(compliant)}"
+            )
+        # A portion already physically loaded stays in the meal during
+        # quarantine, but it must not leave the kitchen inside a delivery.
+        blocked = [
+            r for r in rows if trace.pot_verdict(r["pot_id"]) == "quarantined"
+        ]
+        if blocked:
+            name = _prep_type(conn, pt_id)["name"]
+            ids = ", ".join(str(r["id"]) for r in blocked)
+            problems.append(
+                f"{name}: loaded portion(s) {ids} are quarantined and cannot be delivered"
             )
     if problems:
         raise DomainError(409, "meal not ready for delivery: " + "; ".join(problems))
@@ -914,3 +1198,243 @@ def deliver_meal(conn: sqlite3.Connection, meal_id: int) -> dict:
     detail = get_meal_detail(conn, meal_id)
     detail["mock_delivery_receipt"] = f"MOCK-DEL-{meal_id:06d}"
     return detail
+
+
+# --------------------------------------------------------------------------- #
+# received batches & quarantine orders
+# --------------------------------------------------------------------------- #
+
+def receive_batch(conn: sqlite3.Connection, batch_no: str, qty_received: int) -> dict:
+    """Register a goods-received batch with a unique number and positive qty."""
+    if not batch_no or not batch_no.strip():
+        raise DomainError(422, "batch number is required")
+    if qty_received <= 0:
+        raise DomainError(422, "received quantity must be positive")
+    batch_no = batch_no.strip()
+    try:
+        cur = conn.execute(
+            "INSERT INTO batches (batch_no, qty_received) VALUES (?, ?)",
+            (batch_no, qty_received),
+        )
+    except sqlite3.IntegrityError:
+        raise DomainError(409, f"batch number '{batch_no}' already registered")
+    return get_batch_detail(conn, cur.lastrowid)
+
+
+def list_batches(conn: sqlite3.Connection) -> list[dict]:
+    return [
+        get_batch_detail(conn, r["id"])
+        for r in conn.execute("SELECT id FROM batches ORDER BY id").fetchall()
+    ]
+
+
+def get_batch_detail(conn: sqlite3.Connection, batch_id: int) -> dict:
+    batch = _get(conn, "batches", batch_id)
+    used = conn.execute(
+        "SELECT COALESCE(SUM(qty),0) AS c FROM pot_batch_inputs WHERE batch_id = ?",
+        (batch_id,),
+    ).fetchone()["c"]
+    orders = conn.execute(
+        "SELECT id, status, created_at, lifted_at FROM quarantine_orders "
+        "WHERE batch_id = ? ORDER BY id",
+        (batch_id,),
+    ).fetchall()
+    active = any(r["status"] == "open" for r in orders)
+    return {
+        "id": batch["id"],
+        "batch_no": batch["batch_no"],
+        "qty_received": batch["qty_received"],
+        "qty_used": used,
+        "qty_available": batch["qty_received"] - used,
+        "quarantined": active,
+        "created_at": batch["created_at"],
+        "quarantine_orders": [dict(r) for r in orders],
+    }
+
+
+def _build_quarantine_snapshot(conn: sqlite3.Connection, order_id: int) -> None:
+    """Freeze the trace at order-open time.
+
+    Pot snapshot: every pot whose portions the quarantined batch reaches
+    directly or indirectly (hit), plus pots whose facts are unregistered and
+    therefore cannot be cleared (unknown). Receipts are the same cut over
+    portions already physically delivered; only hit portions are listed for a
+    hit receipt, and unknown receipts carry no hit portion list.
+    """
+    order = _get(conn, "quarantine_orders", order_id)
+    batch_id = order["batch_id"]
+    trace = Trace(conn)
+
+    pot_rows = conn.execute(
+        "SELECT id, status FROM pots WHERE status != 'planned' ORDER BY id"
+    ).fetchall()
+    for pot in pot_rows:
+        verdict = trace.pot_verdict(pot["id"])
+        known_hits = batch_id in trace.known.get(pot["id"], set())
+        if known_hits:
+            stored_verdict = "hit"
+        elif verdict == "undeterminable":
+            stored_verdict = "unknown"
+        else:
+            continue
+        conn.execute(
+            "INSERT INTO quarantine_snapshot_pots (order_id, pot_id, verdict) "
+            "VALUES (?, ?, ?)",
+            (order_id, pot["id"], stored_verdict),
+        )
+
+    # Receipts that actually went out before this order opened. Reservations
+    # and discards are deliberately excluded.
+    delivered = conn.execute(
+        "SELECT id FROM meals WHERE status = 'delivered' ORDER BY id"
+    ).fetchall()
+    for meal_row in delivered:
+        meal_id = meal_row["id"]
+        loaded = conn.execute(
+            """
+            SELECT p.id AS portion_id, p.pot_id
+            FROM portions p
+            WHERE p.meal_id = ? AND p.state = 'loaded'
+            ORDER BY p.id
+            """,
+            (meal_id,),
+        ).fetchall()
+        hit_portions = [
+            r["portion_id"]
+            for r in loaded
+            if batch_id in trace.known.get(r["pot_id"], set())
+        ]
+        unknown_portions = [
+            r for r in loaded
+            if r["portion_id"] not in hit_portions
+            and trace.pot_verdict(r["pot_id"]) == "undeterminable"
+        ]
+        if hit_portions:
+            cur = conn.execute(
+                "INSERT INTO quarantine_snapshot_receipts (order_id, meal_id, verdict) "
+                "VALUES (?, ?, 'hit')",
+                (order_id, meal_id),
+            )
+            snapshot_id = cur.lastrowid
+            for portion_id in hit_portions:
+                conn.execute(
+                    "INSERT INTO quarantine_snapshot_receipt_portions "
+                    "(snapshot_id, portion_id) VALUES (?, ?)",
+                    (snapshot_id, portion_id),
+                )
+        elif unknown_portions:
+            conn.execute(
+                "INSERT INTO quarantine_snapshot_receipts (order_id, meal_id, verdict) "
+                "VALUES (?, ?, 'unknown')",
+                (order_id, meal_id),
+            )
+
+
+def open_quarantine(conn: sqlite3.Connection, batch_id: int) -> dict:
+    """Open a quarantine order against one registered received batch.
+
+    One open order is enough to forbid the batch and every portion made from
+    it directly or indirectly. Only reservations are released; portions
+    already loaded keep their physical place but can never be delivered while
+    the order stays open. The whole operation is atomic.
+    """
+    _get(conn, "batches", batch_id)  # 404 if unknown
+    with savepoint(conn):
+        cur = conn.execute(
+            "INSERT INTO quarantine_orders (batch_id, status) VALUES (?, 'open')",
+            (batch_id,),
+        )
+        order_id = cur.lastrowid
+        # Freeze facts before reallocation moves anything; the snapshot itself
+        # is immutable once written.
+        _build_quarantine_snapshot(conn, order_id)
+        # reallocate -> _prune releases only reservations on now-quarantined
+        # portions. Loaded portions are intentionally untouched and stay
+        # physically in their meals, undeliverable while the order is open.
+        reallocate(conn)
+    return get_quarantine_order(conn, order_id)
+
+
+def lift_quarantine(conn: sqlite3.Connection, order_id: int) -> dict:
+    """Lift exactly this order; other open orders keep the batch quarantined."""
+    order = _get(conn, "quarantine_orders", order_id)
+    if order["status"] != "open":
+        raise DomainError(
+            409, f"quarantine order {order_id} is already lifted"
+        )
+    conn.execute(
+        "UPDATE quarantine_orders SET status = 'lifted', "
+        "lifted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
+        (order_id,),
+    )
+    # Portions no longer under any open order and still in the common
+    # container rejoin allocation under the original rules.
+    reallocate(conn)
+    return get_quarantine_order(conn, order_id)
+
+
+def list_quarantine_orders(conn: sqlite3.Connection) -> list[dict]:
+    return [
+        get_quarantine_order(conn, r["id"])
+        for r in conn.execute("SELECT id FROM quarantine_orders ORDER BY id").fetchall()
+    ]
+
+
+def get_quarantine_order(conn: sqlite3.Connection, order_id: int) -> dict:
+    order = _get(conn, "quarantine_orders", order_id)
+    batch = _get(conn, "batches", order["batch_id"])
+
+    pots = [
+        {
+            "pot_id": r["pot_id"],
+            "verdict": r["verdict"],
+        }
+        for r in conn.execute(
+            "SELECT pot_id, verdict FROM quarantine_snapshot_pots "
+            "WHERE order_id = ? ORDER BY pot_id",
+            (order_id,),
+        ).fetchall()
+    ]
+
+    receipts = []
+    receipt_rows = conn.execute(
+        "SELECT * FROM quarantine_snapshot_receipts WHERE order_id = ? ORDER BY id",
+        (order_id,),
+    ).fetchall()
+    for rr in receipt_rows:
+        portion_rows = conn.execute(
+            """
+            SELECT rp.portion_id, p.pot_id, p.seq
+            FROM quarantine_snapshot_receipt_portions rp
+            JOIN portions p ON p.id = rp.portion_id
+            WHERE rp.snapshot_id = ?
+            ORDER BY rp.portion_id
+            """,
+            (rr["id"],),
+        ).fetchall()
+        receipts.append(
+            {
+                "meal_id": rr["meal_id"],
+                "mock_delivery_receipt": f"MOCK-DEL-{rr['meal_id']:06d}",
+                "verdict": rr["verdict"],
+                "hit_portions": [
+                    {
+                        "portion_id": r["portion_id"],
+                        "pot_id": r["pot_id"],
+                        "seq": r["seq"],
+                    }
+                    for r in portion_rows
+                ],
+            }
+        )
+
+    return {
+        "id": order["id"],
+        "batch_id": order["batch_id"],
+        "batch_no": batch["batch_no"],
+        "status": order["status"],
+        "created_at": order["created_at"],
+        "lifted_at": order["lifted_at"],
+        "trace_pots": pots,
+        "delivery_receipts": receipts,
+    }

@@ -102,12 +102,14 @@ CREATE TABLE IF NOT EXISTS withdrawn_claims (
 --   container = still in the common container (public pool) or reserved
 --   loaded    = taken out of the common container and placed into a meal
 --   discarded = written off, can never return
+--   invested  = put into another pot as a real ingredient; can never be
+--               reserved, loaded or invested again
 CREATE TABLE IF NOT EXISTS portions (
     id           INTEGER PRIMARY KEY,
     pot_id       INTEGER NOT NULL REFERENCES pots(id),
     seq          INTEGER NOT NULL,
     state        TEXT NOT NULL DEFAULT 'container'
-                 CHECK (state IN ('container','loaded','discarded')),
+                 CHECK (state IN ('container','loaded','discarded','invested')),
     meal_id      INTEGER REFERENCES meals(id), -- holder: reservation or loader
     UNIQUE (pot_id, seq)
 );
@@ -121,7 +123,101 @@ CREATE TABLE IF NOT EXISTS discards (
     reason     TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+
+-- A goods-received batch (收货批次): a unique batch number with a positive
+-- integer quantity booked into the kitchen at receiving time.
+CREATE TABLE IF NOT EXISTS batches (
+    id          INTEGER PRIMARY KEY,
+    batch_no    TEXT NOT NULL UNIQUE,
+    qty_received INTEGER NOT NULL CHECK (qty_received > 0),
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- Batch material actually declared on a pot start: how many units of this
+-- received batch went into that pot. Immutable once the start is accepted.
+CREATE TABLE IF NOT EXISTS pot_batch_inputs (
+    id       INTEGER PRIMARY KEY,
+    pot_id   INTEGER NOT NULL REFERENCES pots(id),
+    batch_id INTEGER NOT NULL REFERENCES batches(id),
+    qty      INTEGER NOT NULL CHECK (qty > 0),
+    UNIQUE (pot_id, batch_id)
+);
+
+-- Whole portions actually taken from another completed pot and put into this
+-- pot at start. The source portion becomes 'invested' and is consumed forever.
+CREATE TABLE IF NOT EXISTS pot_portion_inputs (
+    id                INTEGER PRIMARY KEY,
+    pot_id            INTEGER NOT NULL REFERENCES pots(id),
+    source_portion_id INTEGER NOT NULL UNIQUE REFERENCES portions(id)
+);
+
+-- A quarantine order (隔离单) against one received batch. A batch may carry
+-- several independent orders; lifting one never lifts the others. The
+-- quarantine state is active while every active order stays open.
+CREATE TABLE IF NOT EXISTS quarantine_orders (
+    id          INTEGER PRIMARY KEY,
+    batch_id    INTEGER NOT NULL REFERENCES batches(id),
+    status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','lifted')),
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    lifted_at   TEXT
+);
+
+-- Immutable snapshot of the trace computed when a quarantine order opened.
+-- Later deliveries or lifts must never rewrite these rows.
+-- verdict: hit   = the pot/portion provably contains the quarantined batch;
+--          unknown = no proven hit, but the facts include unregistered
+--                    sources, so containment cannot be decided.
+CREATE TABLE IF NOT EXISTS quarantine_snapshot_pots (
+    id          INTEGER PRIMARY KEY,
+    order_id    INTEGER NOT NULL REFERENCES quarantine_orders(id),
+    pot_id      INTEGER NOT NULL REFERENCES pots(id),
+    verdict     TEXT NOT NULL CHECK (verdict IN ('hit','unknown'))
+);
+
+CREATE TABLE IF NOT EXISTS quarantine_snapshot_receipts (
+    id            INTEGER PRIMARY KEY,
+    order_id      INTEGER NOT NULL REFERENCES quarantine_orders(id),
+    meal_id       INTEGER NOT NULL REFERENCES meals(id),
+    verdict       TEXT NOT NULL CHECK (verdict IN ('hit','unknown'))
+);
+
+CREATE TABLE IF NOT EXISTS quarantine_snapshot_receipt_portions (
+    id           INTEGER PRIMARY KEY,
+    snapshot_id  INTEGER NOT NULL
+                 REFERENCES quarantine_snapshot_receipts(id),
+    portion_id   INTEGER NOT NULL REFERENCES portions(id)
+);
 """
+
+# Portion states added after the first release. Databases created by an older
+# build carry a CHECK constraint without 'invested', so rebuild the table once.
+_MIGRATIONS = [
+    (
+        "portions",
+        """
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'portions'
+          AND sql NOT LIKE '%invested%'
+        """,
+        """
+        PRAGMA foreign_keys = OFF;
+        CREATE TABLE portions_new (
+            id           INTEGER PRIMARY KEY,
+            pot_id       INTEGER NOT NULL REFERENCES pots(id),
+            seq          INTEGER NOT NULL,
+            state        TEXT NOT NULL DEFAULT 'container'
+                         CHECK (state IN ('container','loaded','discarded','invested')),
+            meal_id      INTEGER REFERENCES meals(id),
+            UNIQUE (pot_id, seq)
+        );
+        INSERT INTO portions_new (id, pot_id, seq, state, meal_id)
+        SELECT id, pot_id, seq, state, meal_id FROM portions;
+        DROP TABLE portions;
+        ALTER TABLE portions_new RENAME TO portions;
+        PRAGMA foreign_keys = ON;
+        """,
+    ),
+]
 
 
 def connect(db_path: str | None = None) -> sqlite3.Connection:
@@ -136,6 +232,11 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
+    # Run table-shape migrations first so the main schema script only has to
+    # create the tables that do not exist yet.
+    for _table, probe, script in _MIGRATIONS:
+        if conn.execute(probe).fetchone() is not None:
+            conn.executescript(script)
     conn.executescript(SCHEMA)
     conn.commit()
 
@@ -147,6 +248,24 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.commit()
     except Exception:
         conn.rollback()
+        raise
+
+
+@contextmanager
+def savepoint(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Atomic sub-operation inside the serialized request.
+
+    The global request lock already prevents inter-request races; this only
+    guarantees that a multi-step mutation either lands completely or leaves
+    the connection's pending transaction untouched on a domain failure.
+    """
+    conn.execute("SAVEPOINT sp_domain")
+    try:
+        yield conn
+        conn.execute("RELEASE SAVEPOINT sp_domain")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT sp_domain")
+        conn.execute("RELEASE SAVEPOINT sp_domain")
         raise
 
 

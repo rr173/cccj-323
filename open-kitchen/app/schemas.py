@@ -39,9 +39,23 @@ class PotPlanIn(BaseModel):
     planned_qty: int = Field(gt=0)
 
 
+class BatchUseIn(BaseModel):
+    batch_id: int
+    qty: int = Field(gt=0)
+
+
+class PortionUseIn(BaseModel):
+    portion_id: int
+
+
 class PotStartIn(BaseModel):
     actual_labels: list[str] = Field(default_factory=list)
     actual_qty: int = Field(gt=0)
+    # Actual material declaration at start. Optional for backwards
+    # compatibility: a start without any declaration keeps unregistered
+    # provenance (来源未登记).
+    batch_inputs: list[BatchUseIn] = Field(default_factory=list)
+    portion_inputs: list[PortionUseIn] = Field(default_factory=list)
 
 
 class LoadIn(BaseModel):
@@ -55,3 +69,8 @@ class DiscardIn(BaseModel):
 
 class WithdrawIn(BaseModel):
     prep_type_id: int | None = None
+
+
+class BatchIn(BaseModel):
+    batch_no: str = Field(min_length=1)
+    qty_received: int = Field(gt=0)
