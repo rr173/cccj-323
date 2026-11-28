@@ -10,15 +10,34 @@ Python + FastAPI + SQLite 的模拟后端。**只出具模拟回执（mock recei
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --reload
-# 数据库文件位置可用环境变量 OPEN_KITCHEN_DB 覆盖，默认 open_kitchen.db
+# 厨房数据库文件位置可用环境变量 OPEN_KITCHEN_DB 覆盖，默认 open_kitchen.db
 ```
 
-交互式文档：`http://127.0.0.1:8000/docs`
+### 模拟收银服务（独立运行、独立持久化）
+
+收费取餐所需的本地模拟收银是**另一个进程、另一份 SQLite 文件**，只模拟
+按取餐单号幂等扣款、查单、原路全退，不接真实支付：
+
+```bash
+OPEN_KITCHEN_CASHIER_DB=/tmp/open_kitchen_cashier.db \
+  uvicorn app.cashier_main:app --port 8100
+# 厨房侧用 OPEN_KITCHEN_CASHIER_URL 指向它（默认 http://127.0.0.1:8100）
+```
+
+交互式文档：厨房 `http://127.0.0.1:8000/docs`，收银
+`http://127.0.0.1:8100/docs`。
 
 测试：
 
 ```bash
 python -m pytest tests/ -q
+```
+
+本地端到端验证（会同时起两个服务、用临时数据库，覆盖扣款 / 幂等重发 /
+回包丢失后恢复 / 全退 / 拒付）：
+
+```bash
+bash scripts/verify_pickups.sh
 ```
 
 ## 领域模型与规则映射
@@ -81,10 +100,120 @@ python -m pytest tests/ -q
    继承自同类但未实际使用该批次的份也不算。未确认命中、但实际交付份含未登记
    来源的回执单独标 `unknown`（无法判断）。解除隔离或后续交付**不会改写**
    这份开单时的结果。
+10. **收费取餐（可选）**：见下节。收费订单只能凭取餐单号整组交付，未选收费
+    的订单沿用原来的 `/meals/{id}/deliver`。
 
 > 注意：不能用 FastAPI 的同步生成器依赖来持锁——anyio 线程池可能在不同
 > 工作线程进入/退出该依赖，而线程锁是线程绑定的，会导致释放失败并死锁。
-> 因此这里用普通装饰器在同一线程内包住整个端点。
+> 因此这里用普通装饰器在同一线程内包住整个端点。`POST /pickups` 是唯一例外：
+> 它只在本地阶段持锁，等待收银时主动释放。
+
+## 收费取餐（模拟收银）
+
+### 下单：收费模式与不可更改的登记价
+
+`POST /orders` 增加两个可选字段：
+
+```json
+{
+  "customer": "Ada",
+  "items": [{"menu_item_id": 1}, {"menu_item_id": 1}],
+  "charge_mode": "per_meal",        // 可选；不传即沿用原接口（不收费）
+  "prices_fen": [1250, 800]         // 与 items 逐项对齐，正整数的“分”
+}
+```
+
+- 选择收费时，每餐都必须登记一个**正整数的分价**；数量不足/多余、0、负数、
+  布尔、小数都会被 422 拒绝；
+- 登记价写在 `meal_prices`，**不可更改**；`GET /meals/{id}` 返回
+  `registered_price_fen`；
+- 未选择收费的订单可以事后由管理员调用
+  `PUT /meals/{id}/price?price_fen=...` 一次性登记价格（已登记/已收费则 409），
+  但仍沿用原交付接口，不能走取餐单；
+- 收费订单里的每道餐**不能**用 `POST /meals/{id}/deliver` 直接交付（409），
+  必须凭取餐单号整组取出。
+
+### 取餐单：`POST /pickups`
+
+```json
+{
+  "pickup_no": "P-1",
+  "order_id": 1,
+  "meal_ids": [3, 1],              // 顺序无关；必须是同一收费订单内的非空、不重复餐号
+  // 以下为本地验证用的模拟开关（不接真实支付）：
+  "charge_decline": false,
+  "charge_drop_response": false,   // 收银已记账但回包丢失
+  "charge_delay_seconds": 0,
+  "refund_drop_response": false,
+  "refund_delay_seconds": 0
+}
+```
+
+规则与状态（`GET /pickups/{id}`、`GET /pickup-numbers/{pickup_no}`）：
+
+| 状态 | 含义 |
+| --- | --- |
+| `intent` / `pending_charge` | 本地已登记；扣款结果**未知**（`processing=true`） |
+| `held` | 收银已确认扣款，正在尝试整组交付 |
+| `delivered` | 整组已交付，并生成模拟取餐回执 `MOCK-PICK-xxxxxx` |
+| `refund_pending` | 已扣款但无法整组交付，等待全退确认 |
+| `refunded` | 收银**已确认**原路全额退回；没有任何餐被交出 |
+| `declined` | 收银明确拒付；没有扣款，也没有交出任何餐 |
+
+- 仅按提交的这组餐收费：按每餐登记价求和扣一笔；未提交的餐不收费、不交付。
+  回执列出取餐单号、金额、每餐的 `MOCK-DEL-xxxxxx` 交付回执号。
+- `charge.confirmed` / `refund.confirmed` 只有在收银确认后才为真；
+  “已记账但没回包”时状态保持 `pending_charge` / `refund_pending`，
+  `processing=true`，绝不报成成功或已退款。
+- **幂等**：同号同组重发返回同一结算单（200），不会二次扣款；同号改餐组
+  返回 409；收银侧以取餐单号为幂等键，即使厨房重启后重发也能对账结清。
+- **整组或零交付**：扣款确认后先检查这组餐是否都仍未交付且满足原有交付条件
+  （`done` 锅、标签相容、无隔离）。满足则在一个本地事务里整组交付并写回执；
+  任一不满足就一餐都不交，转 `refund_pending` 并全额原路退款。
+  已交付的餐照常按原规则参与批次追溯；没交出的不算。
+- **不共享事务**：厨房先提交本地 intent，再用另一份连接/进程调用收银；
+  结果未知期间不持数据库锁，值班员仍可改排除标签、处理隔离、正常备餐。
+- **重叠取餐单**：前面还有未结算单占用同一餐时，新单号直接被拒绝（409）；
+  不同取餐单的并行请求由接受先后（`seq`）裁决，同一餐最多出现在一张成功
+  回执中。拒付/全退的单不交餐，也不阻止这些餐以后用新取餐单号取走。
+
+### 收银接口（独立服务 `app.cashier_main`）
+
+- `POST /charges`：按 `idempotency_key`（= 取餐单号）幂等扣款；明确拒付返回
+  402 并记账为 `declined`；`simulate.charge_drop_response` 时记账后丢回包；
+- `GET /charges/{id}`、`GET /charges/by-key/{key}`：查单；
+- `POST /refunds`：只按原 `charge_id` 全额退款，幂等；`GET /refunds/{id}`、
+  `GET /refunds/by-charge/{charge_id}`。
+
+## 如何用本地模拟服务验证扣款、退款及交付结果
+
+```bash
+# 终端 1：收银（独立持久化）
+OPEN_KITCHEN_CASHIER_DB=/tmp/cashier.db uvicorn app.cashier_main:app --port 8100
+# 终端 2：厨房
+OPEN_KITCHEN_CASHIER_URL=http://127.0.0.1:8100 uvicorn app.main:app --port 8000
+
+# 一键脚本（临时库、两进程、全流程断言）
+bash scripts/verify_pickups.sh
+```
+
+脚本与 `tests/test_pickups.py` 覆盖的断言：
+
+1. **扣款**：`GET :8100/charges/by-key/P-100` 里恰好一笔、金额等于所选餐
+   登记价之和；`GET /pickup-numbers/P-100` 回执只含这组餐及其交付回执号；
+2. **幂等**：换餐号顺序重发同一单号，返回同一结算单，收银仍只有一笔；
+   同号改餐组返回 409；
+3. **回包丢失**：带 `charge_drop_response` 提交 → 回包显示
+   `pending_charge`；随后 `GET :8100/charges/by-key/P-101` 可见收银其实已
+   记账；再用同号重发即结清（或重启厨房进程后重发同样有效）；
+4. **退款**：让组内一餐不满足交付条件 → 回包显示 `refunded` 且
+   `refund.confirmed=true`，`GET :8100/refunds/by-charge/{id}` 金额为全额；
+   `refund_drop_response` 时回包停在 `refund_pending`（`processing=true`），
+   再重发才变 `refunded`；
+5. **拒付**：`charge_decline` → `declined`，没有回执、餐保持 `open`，换新
+   取餐单号仍可取走；
+6. **交付结果**：成功时各餐 `status=delivered`，未选中的餐保持 `open`；
+   `/deliver` 对收费餐返回 409。
 
 ## 主要接口
 
@@ -93,13 +222,14 @@ python -m pytest tests/ -q
 - `POST /menu-items` `GET /menu-items/{id}`
 
 ### 顾客
-- `POST /orders`（返回模拟回执 `MOCK-RCP-xxxxxx` 与各餐缺份）
+- `POST /orders`（返回模拟回执 `MOCK-RCP-xxxxxx` 与各餐缺份；可选
+  `charge_mode` + `prices_fen` 开启收费取餐）
 - `GET /orders/{id}`、`GET /meals/{id}`（缺份 `shortfall`、已装入份、预留、
-  撤回标记、弃用记录）
+  撤回标记、弃用记录、`registered_price_fen`）
 - `PUT /meals/{id}/exclusions`
 - `POST /meals/{id}/withdraw`、`POST /meals/{id}/rerequest`
 - `POST /meals/{id}/load`（可指定 `portion_id`，或按类型自动选最早合规份）
-- `POST /meals/{id}/deliver`（成功返回 `MOCK-DEL-xxxxxx`）
+- `POST /meals/{id}/deliver`（成功返回 `MOCK-DEL-xxxxxx`；收费订单的餐 409）
 
 ### 厨房
 - `POST /pots`（计划锅，自动承接需求）
@@ -114,6 +244,12 @@ python -m pytest tests/ -q
 - `POST /batches/{id}/quarantine`（开隔离单，返回开单时冻结的追溯快照）
 - `GET /quarantine-orders`、`GET /quarantine-orders/{id}`
 - `POST /quarantine-orders/{id}/lift`（只解除这一张单）
+
+### 收费取餐（厨房/值班员）
+- `POST /pickups`（提交/继续一张取餐单；非阻塞等待收银）
+- `GET /pickups`、`GET /pickups/{settlement_id}`、
+  `GET /pickup-numbers/{pickup_no}`（按取餐单号查，含未知结果时的 `processing`）
+- `PUT /meals/{id}/price?price_fen=...`（仅给未收费订单一次性登记价格）
 
 ## 餐详情里的两种“缺份”口径
 
@@ -131,3 +267,8 @@ python -m pytest tests/ -q
 混合事实、隔离对直接/间接制成份的全面禁止（预留释放、装入保留但禁交付、
 不可再投入、不计可用库存、隔离中仍可完成）、多张隔离单的独立解除、解除后
 按原规则再分配，以及开单快照对命中锅/命中回执份号与“无法判断”回执的冻结。
+
+`tests/test_pickups.py` 覆盖收费取餐：收费开关与不可改价、收费餐禁止直交、
+按取餐单号幂等扣款与改单拒绝、仅按所选餐收费、未知回包时厨房继续工作、
+厨房重启后重发结清、拒付不交餐、整组不可交则全退且未确认不报已退、
+重叠取餐单拒绝与“同一餐只进一张成功回执”。

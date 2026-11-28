@@ -6,20 +6,24 @@ safety advice.
 
 Concurrency: one process-wide RLock serializes every mutating request, so
 contention is resolved purely by request acceptance order. Reads use the same
-lock to observe a consistent snapshot.
+lock to observe a consistent snapshot. The single exception is the charged
+pickup endpoint: it only holds that lock for local database phases and releases
+it across cashier calls, so kitchen work continues while a charge outcome is
+unknown.
 """
 from __future__ import annotations
 
 import functools
 import json
-import threading
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import services
-from .database import DEFAULT_DB_PATH, connect, init_db
+from . import pickups, services
+from .cashier_client import CashierClient
+from .database import connect, default_db_path, init_db
+from .locks import db_lock
 from .schemas import (
     BatchIn,
     DiscardIn,
@@ -27,6 +31,7 @@ from .schemas import (
     LoadIn,
     MenuItemIn,
     OrderIn,
+    PickupIn,
     PotPlanIn,
     PotStartIn,
     PrepTypeIn,
@@ -38,7 +43,9 @@ from .schemas import (
 # (not a yielding dependency): anyio may run the enter/exit of a sync
 # generator dependency on different worker threads, and a threading lock is
 # thread-bound, which would make release fail and deadlock the app.
-write_lock = threading.RLock()
+# Pickup settlement endpoints use this same lock only around local database
+# phases and release it while calling the external cashier.
+write_lock = db_lock
 
 
 def serialized(func):
@@ -52,7 +59,7 @@ def serialized(func):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    conn = connect(DEFAULT_DB_PATH)
+    conn = connect(default_db_path())
     init_db(conn)
     app.state.db = conn
     yield
@@ -126,8 +133,26 @@ def get_menu_item(menu_item_id: int, conn=Depends(get_conn)):
 def place_order(body: OrderIn, conn=Depends(get_conn)):
     try:
         return services.place_order(
-            conn, body.customer, [item.model_dump() for item in body.items]
+            conn,
+            body.customer,
+            [item.model_dump() for item in body.items],
+            charge_mode=body.charge_mode,
+            prices_fen=body.prices_fen,
         )
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+@app.put("/meals/{meal_id}/price", tags=["meals"])
+@serialized
+def set_meal_price(meal_id: int, price_fen: int, conn=Depends(get_conn)):
+    """Admin-only price registration for an existing unpaid order.
+
+    A price is registered once and never changes. Orders created with a charge
+    mode already registered their prices at creation time.
+    """
+    try:
+        return services.register_meal_price(conn, meal_id, price_fen)
     except services.DomainError as e:
         raise HTTPException(e.status_code, e.detail)
 
@@ -339,3 +364,59 @@ def get_quarantine_order(order_id: int, conn=Depends(get_conn)):
 @app.get("/health", tags=["meta"])
 def health():
     return {"status": "ok", "mode": "simulation", "dietary_advice": False}
+
+
+# --------------------------------------------------------------------------- #
+# charged pickup settlement (simulated cashier)
+# --------------------------------------------------------------------------- #
+
+def get_cashier() -> CashierClient:
+    """Cashier client. Tests may replace it via app.dependency_overrides."""
+    return CashierClient()
+
+
+@app.post("/pickups", status_code=201, tags=["pickups"])
+def create_pickup(
+    body: PickupIn, conn=Depends(get_conn), cashier: CashierClient = Depends(get_cashier)
+):
+    """Submit (or resume) one pickup number for a set of meals of one order.
+
+    Deliberately NOT wrapped in @serialized: the endpoint commits the local
+    intent, then waits for the cashier *without* holding the database lock, so
+    the kitchen can keep changing exclusions, handling quarantine and preparing
+    meals while the outcome is unknown. Local state transitions take the lock
+    themselves; contention is still resolved in acceptance order.
+    """
+    view, created = pickups.submit(
+        conn,
+        cashier,
+        pickup_no=body.pickup_no,
+        order_id=body.order_id,
+        meal_ids=body.meal_ids,
+        simulate=body.simulation(),
+    )
+    return JSONResponse(status_code=201 if created else 200, content=view)
+
+
+@app.get("/pickups", tags=["pickups"])
+@serialized
+def list_pickups(conn=Depends(get_conn)):
+    return pickups.list_settlements(conn)
+
+
+@app.get("/pickups/{settlement_id}", tags=["pickups"])
+@serialized
+def get_pickup(settlement_id: int, conn=Depends(get_conn)):
+    try:
+        return pickups.get_settlement(conn, settlement_id)
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+
+
+@app.get("/pickup-numbers/{pickup_no}", tags=["pickups"])
+@serialized
+def get_pickup_by_number(pickup_no: str, conn=Depends(get_conn)):
+    try:
+        return pickups.find_view_by_pickup_no(conn, pickup_no)
+    except services.DomainError as e:
+        raise HTTPException(e.status_code, e.detail)

@@ -12,9 +12,22 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Iterator
 
-DEFAULT_DB_PATH = os.environ.get(
-    "OPEN_KITCHEN_DB", os.path.join(os.path.dirname(__file__), "..", "open_kitchen.db")
-)
+
+def default_db_path() -> str:
+    """Resolve the kitchen database path at call time.
+
+    Reading the environment here (instead of at import time) keeps tests and
+    restarts isolated: each process / TestClient lifespan can point at its own
+    file.
+    """
+    return os.environ.get(
+        "OPEN_KITCHEN_DB", os.path.join(os.path.dirname(__file__), "..", "open_kitchen.db")
+    )
+
+
+# Backwards-compatible module constant. Application code uses
+# ``default_db_path()`` so it always observes the current environment.
+DEFAULT_DB_PATH = default_db_path()
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -186,6 +199,84 @@ CREATE TABLE IF NOT EXISTS quarantine_snapshot_receipt_portions (
     snapshot_id  INTEGER NOT NULL
                  REFERENCES quarantine_snapshot_receipts(id),
     portion_id   INTEGER NOT NULL REFERENCES portions(id)
+);
+
+-- ------------------------------------------------------------------------- #
+-- Simulated cashier settlement (模拟收费取餐)
+-- ------------------------------------------------------------------------- #
+
+-- Per-order charging mode, chosen once at order creation. An order without a
+-- mode keeps the legacy, unpaid delivery endpoints.
+CREATE TABLE IF NOT EXISTS order_billing (
+    order_id     INTEGER PRIMARY KEY REFERENCES customer_orders(id),
+    charge_mode  TEXT NOT NULL CHECK (charge_mode IN ('per_meal')),
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- Immutable registered price for one meal, in integer fen (分). Prices are
+-- written when a charged order is created and can never change afterwards.
+CREATE TABLE IF NOT EXISTS meal_prices (
+    meal_id      INTEGER PRIMARY KEY REFERENCES meals(id),
+    price_fen    INTEGER NOT NULL CHECK (price_fen > 0),
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- A pickup settlement (取餐单), idempotent by its pickup number. Its seq is
+-- allocated in intent-acceptance order and decides the winner when requests
+-- overlap on meals.
+-- state machine (charge/refund outcome is only ever a *confirmed* fact):
+--   intent           recorded locally, not yet sent to the cashier
+--   pending_charge   charge request in flight / outcome unknown
+--   held             cashier confirmed the charge (funds held)
+--   delivered        whole group delivered, mock pickup receipt issued
+--   refund_pending   charge confirmed but the group cannot be delivered
+--   refunded         cashier confirmed the full refund; nothing delivered
+--   declined         cashier explicitly refused; nothing charged, nothing delivered
+CREATE TABLE IF NOT EXISTS pickup_settlements (
+    id             INTEGER PRIMARY KEY,
+    seq            INTEGER NOT NULL UNIQUE,  -- acceptance order for contention
+    pickup_no      TEXT NOT NULL UNIQUE,
+    order_id       INTEGER NOT NULL REFERENCES customer_orders(id),
+    state          TEXT NOT NULL DEFAULT 'intent' CHECK (state IN (
+                       'intent','pending_charge','held',
+                       'delivered','refund_pending','refunded','declined')),
+    amount_fen     INTEGER NOT NULL CHECK (amount_fen > 0),
+    charge_ref     TEXT,
+    refund_ref     TEXT,
+    failure_reason TEXT,
+    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- Exactly the meal numbers submitted for one pickup settlement. Order is not
+-- significant; the set of meal numbers is frozen after the first submission.
+CREATE TABLE IF NOT EXISTS pickup_settlement_meals (
+    settlement_id  INTEGER NOT NULL REFERENCES pickup_settlements(id),
+    meal_id        INTEGER NOT NULL REFERENCES meals(id),
+    registered_price_fen INTEGER NOT NULL CHECK (registered_price_fen > 0),
+    delivered      INTEGER NOT NULL DEFAULT 0 CHECK (delivered IN (0,1)),
+    delivery_receipt TEXT,
+    UNIQUE (settlement_id, meal_id)
+);
+
+-- Simulated pickup receipt. Written only when the whole group was delivered;
+-- one successful pickup receipt is the sole claim on its meals. Overlap
+-- between different pickup numbers is settled by acceptance order (seq):
+-- the losing settlement must be fully refunded and leave no meal delivered.
+CREATE TABLE IF NOT EXISTS pickup_receipts (
+    id             INTEGER PRIMARY KEY,
+    settlement_id  INTEGER NOT NULL UNIQUE REFERENCES pickup_settlements(id),
+    pickup_no      TEXT NOT NULL,
+    order_id       INTEGER NOT NULL REFERENCES customer_orders(id),
+    amount_fen     INTEGER NOT NULL CHECK (amount_fen > 0),
+    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS pickup_receipt_meals (
+    receipt_id      INTEGER NOT NULL REFERENCES pickup_receipts(id),
+    meal_id         INTEGER NOT NULL REFERENCES meals(id),
+    delivery_receipt TEXT NOT NULL,
+    PRIMARY KEY (receipt_id, meal_id)
 );
 """
 

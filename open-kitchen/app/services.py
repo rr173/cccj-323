@@ -492,15 +492,34 @@ def get_menu_item(conn: sqlite3.Connection, menu_item_id: int) -> dict:
 # orders & meals
 # --------------------------------------------------------------------------- #
 
-def place_order(conn: sqlite3.Connection, customer: str, items: list[dict]) -> dict:
+def place_order(
+    conn: sqlite3.Connection,
+    customer: str,
+    items: list[dict],
+    charge_mode: str | None = None,
+    prices_fen: list[int] | None = None,
+) -> dict:
     if not items:
         raise DomainError(422, "an order needs at least one item")
+    if charge_mode is not None:
+        if charge_mode != "per_meal":
+            raise DomainError(422, "unsupported charge mode")
+        if prices_fen is None or len(prices_fen) != len(items):
+            raise DomainError(
+                422, "a charged order needs exactly one registered price per meal"
+            )
+        for price in prices_fen:
+            if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
+                raise DomainError(422, "every registered price must be a positive integer (fen)")
+    elif prices_fen is not None:
+        raise DomainError(422, "prices can only be given together with a charge mode")
+
     cur = conn.execute(
         "INSERT INTO customer_orders (customer) VALUES (?)", (customer,)
     )
     order_id = cur.lastrowid
     meals = []
-    for line in items:
+    for idx, line in enumerate(items):
         item = _get(conn, "menu_items", line["menu_item_id"])
         exclusions = line.get("exclusions", [])
         mc = conn.execute(
@@ -508,6 +527,17 @@ def place_order(conn: sqlite3.Connection, customer: str, items: list[dict]) -> d
             (order_id, item["id"], dumps_labels(exclusions)),
         )
         meals.append(mc.lastrowid)
+        if charge_mode is not None:
+            # Registered once, immutable from now on.
+            conn.execute(
+                "INSERT INTO meal_prices (meal_id, price_fen) VALUES (?, ?)",
+                (mc.lastrowid, prices_fen[idx]),
+            )
+    if charge_mode is not None:
+        conn.execute(
+            "INSERT INTO order_billing (order_id, charge_mode) VALUES (?, ?)",
+            (order_id, charge_mode),
+        )
     reallocate(conn)
     return get_order(conn, order_id)
 
@@ -520,13 +550,57 @@ def get_order(conn: sqlite3.Connection, order_id: int) -> dict:
             "SELECT id FROM meals WHERE order_id = ? ORDER BY id", (order_id,)
         ).fetchall()
     ]
-    return {
+    billing = conn.execute(
+        "SELECT charge_mode FROM order_billing WHERE order_id = ?", (order_id,)
+    ).fetchone()
+    result = {
         "mock_receipt": f"MOCK-RCP-{order_id:06d}",
         "id": order_id,
         "customer": order["customer"],
         "created_at": order["created_at"],
+        "charge_mode": billing["charge_mode"] if billing else None,
         "meals": meals,
     }
+    return result
+
+
+def register_meal_price(conn: sqlite3.Connection, meal_id: int, price_fen: int) -> dict:
+    """Register an immutable price (fen) for a meal of an order.
+
+    If the meal's order was created with a charge mode, its prices were already
+    registered then; this endpoint can only serve unpaid orders. A registered
+    price is never changed.
+    """
+    if isinstance(price_fen, bool) or not isinstance(price_fen, int):
+        raise DomainError(422, "price must be an integer number of fen")
+    if price_fen <= 0:
+        raise DomainError(422, "price must be a positive integer (fen)")
+    meal = _get(conn, "meals", meal_id)
+    billing = conn.execute(
+        "SELECT 1 FROM order_billing WHERE order_id = ?", (meal["order_id"],)
+    ).fetchone()
+    if billing is not None:
+        raise DomainError(
+            409,
+            "this order was created with a charge mode; its registered prices "
+            "cannot be changed",
+        )
+    if conn.execute(
+        "SELECT 1 FROM meal_prices WHERE meal_id = ?", (meal_id,)
+    ).fetchone() is not None:
+        raise DomainError(409, f"meal {meal_id} already has a registered price")
+    conn.execute(
+        "INSERT INTO meal_prices (meal_id, price_fen) VALUES (?, ?)",
+        (meal_id, price_fen),
+    )
+    return {"meal_id": meal_id, "registered_price_fen": price_fen}
+
+
+def _registered_price_fen(conn: sqlite3.Connection, meal_id: int) -> int | None:
+    row = conn.execute(
+        "SELECT price_fen FROM meal_prices WHERE meal_id = ?", (meal_id,)
+    ).fetchone()
+    return row["price_fen"] if row else None
 
 
 def get_meal_detail(conn: sqlite3.Connection, meal_id: int) -> dict:
@@ -602,6 +676,7 @@ def get_meal_detail(conn: sqlite3.Connection, meal_id: int) -> dict:
         "menu_item_name": item["name"],
         "status": meal["status"],
         "exclusions": loads_labels(meal["exclusions"]),
+        "registered_price_fen": _registered_price_fen(conn, meal_id),
         "recipe": [dict(r) for r in lines],
         "shortfall": [
             {
@@ -1144,7 +1219,35 @@ def discard_portion(conn: sqlite3.Connection, portion_id: int, reason: str) -> d
 
 
 def deliver_meal(conn: sqlite3.Connection, meal_id: int) -> dict:
+    """Legacy delivery: refuse any meal that belongs to a charged order.
+
+    Charged meals go out only through their pickup settlement, so a charged
+    meal can never bypass the pickup number.
+    """
     meal = _get(conn, "meals", meal_id)
+    if meal["order_id"] in _charged_order_ids(conn):
+        raise DomainError(
+            409,
+            "meal belongs to a charged order and can only be taken through a "
+            "pickup settlement",
+        )
+    return _deliver_meal_core(conn, meal)
+
+
+def _charged_order_ids(conn: sqlite3.Connection) -> set[int]:
+    return {
+        r["order_id"]
+        for r in conn.execute("SELECT order_id FROM order_billing").fetchall()
+    }
+
+
+def _deliver_meal_core(conn: sqlite3.Connection, meal: sqlite3.Row) -> dict:
+    """Shared delivery core; callers have already checked order eligibility.
+
+    The pickmeal_service wraps this in a savepoint and rolls it back unless
+    every selected meal can be delivered.
+    """
+    meal_id = meal["id"]
     if meal["status"] == "delivered":
         raise DomainError(409, "meal already delivered")
     exclusions = loads_labels(meal["exclusions"])
@@ -1198,6 +1301,60 @@ def deliver_meal(conn: sqlite3.Connection, meal_id: int) -> dict:
     detail = get_meal_detail(conn, meal_id)
     detail["mock_delivery_receipt"] = f"MOCK-DEL-{meal_id:06d}"
     return detail
+
+
+CHECK_DELIVERABLE = "_delivery_blockers"
+
+
+def _delivery_blockers(conn: sqlite3.Connection, meal_id: int) -> list[str]:
+    """Same delivery conditions as ``_deliver_meal_core`` but read-only.
+
+    Returns a (possibly empty) list of human-readable problems. Used by the
+    pickup settlement to decide *before* delivering whether the whole group
+    can go out.
+    """
+    meal = _get(conn, "meals", meal_id)
+    if meal["status"] == "delivered":
+        return [f"meal {meal_id} already delivered"]
+    exclusions = loads_labels(meal["exclusions"])
+    demand = _recipe_demand(conn, meal_id)
+    trace = Trace(conn)
+    problems: list[str] = []
+    for pt_id, qty in demand.items():
+        rows = conn.execute(
+            """
+            SELECT p.id, po.actual_labels, po.status, p.pot_id
+            FROM portions p JOIN pots po ON po.id = p.pot_id
+            WHERE p.meal_id = ? AND p.state = 'loaded' AND po.prep_type_id = ?
+            """,
+            (meal_id, pt_id),
+        ).fetchall()
+        compliant = [
+            r for r in rows
+            if r["status"] == "done"
+            and _compatible(loads_labels(r["actual_labels"]), exclusions)
+        ]
+        name = _prep_type(conn, pt_id)["name"]
+        if len(compliant) < qty:
+            problems.append(
+                f"{name}: needs {qty} compliant loaded portion(s), has {len(compliant)}"
+            )
+        blocked = [r for r in rows if trace.pot_verdict(r["pot_id"]) == "quarantined"]
+        if blocked:
+            ids = ", ".join(str(r["id"]) for r in blocked)
+            problems.append(
+                f"{name}: loaded portion(s) {ids} are quarantined and cannot be delivered"
+            )
+    return problems
+
+
+def check_meal_deliverable(conn: sqlite3.Connection, meal_id: int) -> list[str]:
+    return _delivery_blockers(conn, meal_id)
+
+
+# --------------------------------------------------------------------------- #
+# received batches & quarantine orders
+# --------------------------------------------------------------------------- #
 
 
 # --------------------------------------------------------------------------- #
